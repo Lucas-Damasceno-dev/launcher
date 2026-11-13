@@ -23,6 +23,7 @@ export default function App() {
   const [sel, setSel] = useState(0);
   const [toast, setToast] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const isExecutingRef = useRef(false);
 
   const results = useMemo(
     () => fuzzyFilter(items, query, (i) => i.name),
@@ -40,6 +41,8 @@ export default function App() {
   useEffect(() => inputRef.current?.focus(), []);
 
   async function run(item: Item) {
+    if (isExecutingRef.current) return;
+    isExecutingRef.current = true;
     try {
       const feedback = await invoke<string>('execute_item', { id: item.id });
       if (feedback) {
@@ -53,6 +56,8 @@ export default function App() {
     } catch (e) {
       setToast(String(e));
       setTimeout(() => setToast(''), 1500);
+    } finally {
+      isExecutingRef.current = false;
     }
   }
 
@@ -71,7 +76,6 @@ export default function App() {
       e.preventDefault();
       invoke<Item[]>('reload_items')
         .then(setItems)
-        .then(load)
         .catch(() => {});
     }
   }

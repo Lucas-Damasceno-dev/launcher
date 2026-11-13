@@ -1,10 +1,10 @@
 //! Parser de arquivos `.desktop` (freedesktop.org) e indexação de apps do sistema.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// App extraído de um arquivo .desktop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopApp {
     pub name: String,
     pub exec: String,
@@ -103,7 +103,19 @@ fn tokenize(s: &str) -> Vec<String> {
     tokens
 }
 
-/// Remove field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m) do Exec.
+/// Escapa argumentos de linha de comando para execução segura via shell.
+pub fn quote_shell_arg(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '=' | ':')) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// Remove field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m) do Exec e cita tokens com segurança.
 pub fn clean_exec(exec: &str) -> String {
     tokenize(exec)
         .into_iter()
@@ -112,23 +124,48 @@ pub fn clean_exec(exec: &str) -> String {
                 && t.starts_with('%')
                 && t.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()))
         })
+        .map(|t| quote_shell_arg(&t))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Indexa apps dos diretórios padrão freedesktop.
-/// Diretórios do usuário têm precedência sobre os do sistema (mesmo nome de arquivo).
-pub fn index_applications() -> Vec<DesktopApp> {
-    let user_dir = dirs::data_dir().map(|d| d.join("applications"));
-    let dirs: Vec<Option<PathBuf>> = vec![
-        Some(PathBuf::from("/usr/share/applications")),
-        Some(PathBuf::from("/usr/local/share/applications")),
-        user_dir,
-    ];
+/// Resolve a lista de diretórios de aplicações respeitando a precedência estrita do padrão XDG:
+/// $XDG_DATA_HOME/applications > cada $XDG_DATA_DIRS/applications (ordem declarada) > fallbacks do sistema.
+pub fn get_xdg_application_dirs(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
 
+    // 1. $XDG_DATA_HOME ou fallback $HOME/.local/share
+    if let Some(data_home) = xdg_data_home.filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(data_home).join("applications"));
+    } else if let Some(home) = home_dir {
+        dirs.push(home.join(".local/share/applications"));
+    }
+
+    // 2. $XDG_DATA_DIRS na ordem declarada, ou fallback /usr/local/share:/usr/share
+    if let Some(data_dirs) = xdg_data_dirs.filter(|s| !s.is_empty()) {
+        for part in std::env::split_paths(data_dirs) {
+            if !part.as_os_str().is_empty() {
+                dirs.push(part.join("applications"));
+            }
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/local/share/applications"));
+        dirs.push(PathBuf::from("/usr/share/applications"));
+    }
+
+    dirs
+}
+
+/// Indexa apps dos diretórios fornecidos respeitando a ordem de precedência.
+/// Itens de diretórios anteriores têm precedência e não são sobrescritos.
+pub fn index_applications_from_dirs(dirs: &[PathBuf]) -> Vec<DesktopApp> {
     let mut map: HashMap<String, DesktopApp> = HashMap::new();
-    for dir in dirs.into_iter().flatten() {
-        let entries = match std::fs::read_dir(&dir) {
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -142,7 +179,8 @@ pub fn index_applications() -> Vec<DesktopApp> {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        map.insert(key, app);
+                        // Precedência estrita: insere apenas se ainda não existir
+                        map.entry(key).or_insert(app);
                     }
                 }
             }
@@ -151,10 +189,19 @@ pub fn index_applications() -> Vec<DesktopApp> {
     map.into_values().collect()
 }
 
+/// Indexa apps dos diretórios padrão freedesktop com resolução dinâmica de precedência.
+pub fn index_applications() -> Vec<DesktopApp> {
+    let dirs = get_xdg_application_dirs(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
+    index_applications_from_dirs(&dirs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const VALID: &str = r#"
 [Desktop Entry]
@@ -205,16 +252,27 @@ NoDisplay=false
     }
 
     #[test]
-    fn clean_exec_remove_field_codes() {
+    fn test_clean_exec_quoting() {
+        // Strip de field codes %[a-zA-Z]
         assert_eq!(clean_exec("firefox %u"), "firefox");
         assert_eq!(clean_exec("code %F"), "code");
         assert_eq!(clean_exec("vlc --started-from-file %U"), "vlc --started-from-file");
-    }
 
-    #[test]
-    fn clean_exec_preserva_argumentos_normais() {
-        assert_eq!(clean_exec("sh -c 'echo oi'"), "sh -c echo oi"); // aspas simples viram tokens
-        assert_eq!(clean_exec("term --title \"Meu Terminal\""), "term --title Meu Terminal");
+        // Preservação de caminhos com espaços
+        assert_eq!(
+            clean_exec(r#""/opt/My App/bin/launcher" %u"#),
+            "'/opt/My App/bin/launcher'"
+        );
+
+        // Preservação de argumentos compostos com aspas e espaços
+        assert_eq!(
+            clean_exec(r#"term --title "Meu Terminal""#),
+            "term --title 'Meu Terminal'"
+        );
+        assert_eq!(
+            clean_exec("sh -c 'echo oi'"),
+            "sh -c 'echo oi'"
+        );
     }
 
     #[test]
@@ -224,15 +282,60 @@ NoDisplay=false
     }
 
     #[test]
-    fn index_nao_panic_em_dirs_ausentes() {
-        // roda contra o sistema real; só garante que não panica
-        let _ = index_applications();
+    fn test_xdg_precedence_ordering() {
+        use std::ffi::OsStr;
+
+        // 1. Ordem quando XDG_DATA_HOME e XDG_DATA_DIRS estão definidos
+        let home = Path::new("/home/user");
+        let dirs = get_xdg_application_dirs(
+            Some(OsStr::new("/custom/data/home")),
+            Some(OsStr::new("/opt/share:/usr/local/share")),
+            Some(home),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/custom/data/home/applications"),
+                PathBuf::from("/opt/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+            ]
+        );
+
+        // 2. Fallback quando variáveis estão ausentes
+        let fallback_dirs = get_xdg_application_dirs(None, None, Some(home));
+        assert_eq!(
+            fallback_dirs,
+            vec![
+                PathBuf::from("/home/user/.local/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+
+        // 3. Teste de precedência funcional em diretórios temporários
+        let temp_dir = std::env::temp_dir().join("launcher_xdg_test");
+        let user_apps = temp_dir.join("user/applications");
+        let sys_apps = temp_dir.join("sys/applications");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&user_apps).unwrap();
+        std::fs::create_dir_all(&sys_apps).unwrap();
+
+        // Cria o mesmo app em ambos os diretórios com execs distintos
+        let desktop_user = "[Desktop Entry]\nType=Application\nName=Editor\nExec=user-editor\n";
+        let desktop_sys = "[Desktop Entry]\nType=Application\nName=Editor\nExec=sys-editor\n";
+
+        std::fs::write(user_apps.join("editor.desktop"), desktop_user).unwrap();
+        std::fs::write(sys_apps.join("editor.desktop"), desktop_sys).unwrap();
+
+        let loaded = index_applications_from_dirs(&[user_apps.clone(), sys_apps.clone()]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].exec, "user-editor", "o app do usuário deve ter precedência");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
-    fn parse_path_helper_inexistente() {
-        // garante que Path helpers não quebram com paths estranhos
-        let p = Path::new("/não/existe.desktop");
-        assert!(p.extension().is_some_and(|x| x == "desktop"));
+    fn index_nao_panic_em_dirs_ausentes() {
+        let _ = index_applications();
     }
 }

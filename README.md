@@ -6,13 +6,18 @@ Enter executa.
 
 ## Funcionalidades
 
-- **Apps do sistema**: indexa `.desktop` de `/usr/share/applications`,
-  `/usr/local/share/applications` e `~/.local/share/applications` (diretório do
-  usuário tem precedência). Ignora entradas `NoDisplay`/`Hidden` e não-Application.
+- **Apps do sistema**: indexa `.desktop` respeitando a precedência estrita do padrão XDG
+  (`$XDG_DATA_HOME/applications` > cada `$XDG_DATA_DIRS/applications` na ordem declarada > fallbacks do sistema).
+  Ignora entradas `NoDisplay`/`Hidden` e não-Application. Argumentos e caminhos com espaços são preservados
+  com quoting seguro (`quote_shell_arg`) e field codes (`%[a-zA-Z]`) são higienizados.
 - **Comandos customizados** (`~/.config/launcher/commands.yaml`):
-  - `shell` — executa comando via `sh -c`
+  - `shell` — executa comando via `sh -c` desacoplado, com ceifador de processos em thread dedicada (`process-reaper`) para prevenir zumbis
   - `text` — copia texto para o clipboard (com toast "Copiado!")
-  - `url` — abre no navegador padrão (xdg-open)
+  - `url` — validação por whitelist estrita (`http://`, `https://`, `mailto:`), rejeitando injeções e flags, abrindo via `xdg-open` direto sem delimitador `--`
+- **Concorrência e Resiliência**:
+  - Backend com catálogo unificado em `RwLock<Catalog>` tolerante a envenenamento (`poison recovery`), liberando o lock imediatamente antes de qualquer execução para evitar contenção de IPC.
+  - Alocador determinístico de IDs que previne colisões e sobrescritas em itens homônimos via sufixação incremental (`-2`, `-3`).
+  - Frontend com proteção contra reentrância em rajadas de `Enter` via `isExecutingRef` com desbloqueio em `finally`, e ciclo único de IPC no `Ctrl+R`.
 - **Fuzzy search** client-side com bônus de prefixo/início de palavra.
 - **Hotkey global configurável** (default `super+space`) em
   `~/.config/launcher/config.yaml`.
