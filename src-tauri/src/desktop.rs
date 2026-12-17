@@ -124,7 +124,13 @@ pub fn clean_exec(exec: &str) -> String {
                 && t.starts_with('%')
                 && t.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic()))
         })
-        .map(|t| quote_shell_arg(&t))
+        .map(|t| {
+            if t == "%%" {
+                quote_shell_arg("%")
+            } else {
+                quote_shell_arg(&t)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }

@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn test_rwlock_poison_recovery() {
-        let state = AppState::new(
+        let state = std::sync::Arc::new(AppState::new(
             vec![Item {
                 id: "test:1".into(),
                 name: "Teste 1".into(),
@@ -170,19 +170,12 @@ mod tests {
                 kind: "app".into(),
             }],
             HashMap::new(),
-        );
+        ));
 
         // Provoca pânico intencional enquanto mantém o write lock em outra thread
-        let _ = std::thread::spawn({
-            let catalog_ptr = std::sync::Arc::new(&state.catalog);
-            // Referência direta à referência estática ou segura
-            move || {
-                let _ = catalog_ptr;
-            }
-        });
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = state.catalog.write().unwrap();
+        let state_clone = std::sync::Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let mut guard = state_clone.catalog.write().unwrap();
             guard.items.push(Item {
                 id: "test:panic".into(),
                 name: "Panic Item".into(),
@@ -190,7 +183,8 @@ mod tests {
                 kind: "app".into(),
             });
             panic!("pânico proposital para envenenar o RwLock");
-        }));
+        });
+        assert!(handle.join().is_err(), "thread secundária deve entrar em pânico");
 
         assert!(state.catalog.is_poisoned(), "lock deve ficar envenenado após pânico");
 
